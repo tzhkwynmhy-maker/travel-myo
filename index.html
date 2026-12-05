@@ -480,6 +480,41 @@
     #grid:not(.list) .badge-new { top: 7px; left: 7px; font-size: .6rem; padding: 3px 6px; }
     #grid:not(.list) .badge-dl { width: 20px; height: 20px; font-size: .7rem; left: 4px; bottom: 4px; }
   }
+
+  /* Recently played: tiles the same size as the main grid (exactly 3 across on a phone) */
+  #recent .tile { width: 150px; }
+  @media (max-width: 600px) and (orientation: portrait) {
+    #recent { gap: 9px; padding-left: 0; padding-right: 0; }
+    #recent .tile { width: calc((100vw - 54px) / 3); padding: 5px 5px 8px; border-radius: 14px; gap: 6px; }
+    #recent .art { border-radius: 10px; }
+    #recent .name { font-size: .78rem; min-height: 2.5em; }
+    #recent .ph { font-size: 2rem; }
+    #recent .fav { top: 7px; right: 7px; width: 30px; height: 30px; }
+    #recent .fav svg { width: 17px; height: 17px; }
+    #recent .badge-new { top: 7px; left: 7px; font-size: .6rem; padding: 3px 6px; }
+    #recent .badge-dl { width: 20px; height: 20px; font-size: .7rem; left: 4px; bottom: 4px; }
+  }
+
+  /* Hide tab */
+  .seg { display: flex; gap: 8px; margin: 0 0 10px; }
+  .segbtn { flex: 1; background: var(--pill); font-weight: 800; padding: 10px 8px; border-radius: 999px; }
+  .segbtn.on { background: var(--accent); color: #fff; }
+  #hideList { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .hrow { cursor: pointer; }
+  .hrow .chk {
+    width: 30px; height: 30px; border-radius: 9px; border: 3px solid #b9c8da; flex: none; background: #fff;
+    display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 900; font-size: 1.05rem;
+  }
+  .hrow.sel { box-shadow: 0 0 0 3px var(--accent) inset; }
+  .hrow.sel .chk { background: var(--accent); border-color: var(--accent); }
+  .actbar {
+    position: sticky; bottom: 0; z-index: 3; background: #fff; border-radius: 18px 18px 0 0; margin: 0 -4px;
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 14px rgba(30, 60, 100, .16);
+    display: flex; align-items: center; gap: 12px;
+  }
+  .actbar .tx { flex: 1; min-width: 0; }
+  .actbar .a1 { font-weight: 800; }
+  .actbar .a2 { font-size: .85rem; color: var(--soft); min-height: 1.1em; }
 </style>
 </head>
 <body>
@@ -598,6 +633,7 @@
     <div class="gtabs">
       <button class="gtab on" data-pane="downloads">Downloads</button>
       <button class="gtab" data-pane="profiles">Profiles</button>
+      <button class="gtab" data-pane="hide">Hide</button>
       <button class="gtab" data-pane="settings">Settings</button>
       <button class="gtab" data-pane="info">Info</button>
     </div>
@@ -661,6 +697,26 @@
       </div>
     </div>
 
+    <div id="paneHide" class="pane" hidden>
+      <div class="panel">
+        <p class="p" style="margin-top:0">Tuck playlists away so they don't show on the main screen. Nothing is deleted from Yoto or from this device, and you can unhide them any time. Tap playlists to tick several, then press the button at the bottom.</p>
+        <div class="seg">
+          <button id="hvShow" class="segbtn on" type="button">Showing</button>
+          <button id="hvHidden" class="segbtn" type="button">Hidden</button>
+        </div>
+        <input id="hideSearch" class="field" type="search" placeholder="Search playlists" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <div class="line wrap">
+          <button id="hideAll" class="btn" type="button">Tick all shown</button>
+          <button id="hideNone" class="btn" type="button">Clear ticks</button>
+        </div>
+      </div>
+      <ul id="hideList"></ul>
+      <div class="actbar" aria-live="polite">
+        <div class="tx"><div class="a1" id="hideCount">0 ticked</div><div class="a2" id="hideMsg"></div></div>
+        <button id="hideGo" class="btn pri" type="button" disabled>Hide</button>
+      </div>
+    </div>
+
     <div id="paneSettings" class="pane" hidden>
       <div class="panel">
         <div class="line">
@@ -699,7 +755,7 @@
 <script>
 'use strict';
 
-const VERSION = 'v1.3: No-data mode button';
+const VERSION = 'v1.4: hide playlists, recently played size';
 // How the group pictures across the top are ordered:
 //   'yoto'   = the same order as in the Yoto app
 //   'newest' = most recently created group first
@@ -941,12 +997,17 @@ function cleanProfiles(raw) {
 }
 // Which playlists the kid may see: null = no limit, otherwise a Set of ids.
 // Combines the chosen profile's list with "only saved playlists".
-function allowedIds(profile, dl, onlyDl) {
+function allowedIds(profile, dl, onlyDl, hidden, allIds) {
   let set = null;
   if (profile) set = new Set(profile.ids);
   if (onlyDl) {
     const saved = new Set(Object.keys(dl || {}));
     set = set ? new Set(Array.from(set).filter((x) => saved.has(x))) : saved;
+  }
+  // Playlists the grown-up has hidden never show on the main screen.
+  if (hidden && Object.keys(hidden).length) {
+    const base = set || new Set(allIds || []);
+    set = new Set(Array.from(base).filter((x) => !hidden[x]));
   }
   return set;
 }
@@ -972,7 +1033,7 @@ const state = {
   offline: false, dl: {}, dlStatus: {}, dlRunning: false, dlRun: null, dlDebug: null,
   settings: { cap: 2 * GB, onlyDl: false, lock: true },
   profiles: [], profileId: null, libDirty: false,
-  dlFilter: 'all', dlQuery: '', est: null, persisted: null, sw: 'not started',
+  dlFilter: 'all', dlQuery: '', hidden: {}, hideSel: new Set(), hideView: 'show', hideQuery: '', est: null, persisted: null, sw: 'not started',
   playSeq: 0, openTok: 0, blobUrl: null, pre: null
 };
 function setCards(list) { state.cards = list; state.byId = new Map(list.map((c) => [c.id, c])); }
@@ -1020,7 +1081,60 @@ function setNoData(on) {
   updateUI();
 }
 function onlyDlNow() { return state.settings.onlyDl || state.offline || !!state.noData; }
-function currentAllow() { return allowedIds(currentProfile(), state.dl, onlyDlNow()); }
+function currentAllow() {
+  const any = Object.keys(state.hidden).length > 0;
+  return allowedIds(currentProfile(), state.dl, onlyDlNow(), state.hidden, any ? state.cards.map((c) => c.id) : null);
+}
+
+// ---- Hiding playlists (kept on this device in 'tm_hidden'; nothing is deleted anywhere) ----
+function saveHidden() { writeJson('tm_hidden', state.hidden); }
+function hideListed() {
+  const q = state.hideQuery.trim().toLowerCase(), wantHidden = state.hideView === 'hidden';
+  return state.cards.filter((c) => !!state.hidden[c.id] === wantHidden && (!q || matches(c, q)));
+}
+function makeHideRow(c) {
+  const thumb = el('div', { class: 'thumb' }); artFor(c, thumb);
+  const info = el('div', { class: 'info' }, el('div', { class: 't' }, c.title), el('div', { class: 's' }, state.dl[c.id] ? 'Saved on this device' : ''));
+  const chk = el('span', { class: 'chk' });
+  const li = el('li', { class: 'drow hrow', role: 'checkbox', tabindex: '0' }, thumb, info, chk);
+  const paint = () => {
+    const on = state.hideSel.has(c.id);
+    li.classList.toggle('sel', on); li.setAttribute('aria-checked', on ? 'true' : 'false'); chk.textContent = on ? '✓' : '';
+  };
+  const flip = () => { if (state.hideSel.has(c.id)) state.hideSel.delete(c.id); else state.hideSel.add(c.id); paint(); paintHide(); };
+  li.addEventListener('click', flip);
+  li.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); } });
+  paint();
+  return li;
+}
+function renderHide() {
+  const ul = $('hideList'); ul.replaceChildren();
+  const list = hideListed();
+  for (const c of list) ul.append(makeHideRow(c));
+  if (!list.length) ul.append(el('li', { class: 'soft' }, !state.cards.length ? 'Your playlists will show here once they have loaded.'
+    : state.hideQuery.trim() ? 'Nothing matches.' : state.hideView === 'hidden' ? 'Nothing is hidden.' : 'Everything is hidden.'));
+  paintHide();
+}
+function paintHide() {
+  let hid = 0; for (const c of state.cards) if (state.hidden[c.id]) hid++;
+  const hiddenView = state.hideView === 'hidden', n = state.hideSel.size;
+  $('hvShow').textContent = 'Showing (' + (state.cards.length - hid) + ')';
+  $('hvHidden').textContent = 'Hidden (' + hid + ')';
+  $('hvShow').classList.toggle('on', !hiddenView); $('hvHidden').classList.toggle('on', hiddenView);
+  $('hideCount').textContent = n + ' ticked';
+  $('hideGo').textContent = (hiddenView ? 'Unhide' : 'Hide') + (n ? ' ' + n : '');
+  $('hideGo').disabled = n === 0;
+}
+function applyHide() {
+  const ids = Array.from(state.hideSel), hide = state.hideView !== 'hidden';
+  if (!ids.length) return;
+  for (const id of ids) { if (hide) state.hidden[id] = Date.now(); else delete state.hidden[id]; }
+  saveHidden();
+  state.hideSel.clear();
+  renderHide();
+  $('hideMsg').textContent = (hide ? 'Hid ' : 'Unhid ') + ids.length + ' playlist' + (ids.length === 1 ? '' : 's') + '.';
+  renderLibrary();
+}
 function shownCards(query) {
   const prof = currentProfile();
   return visibleCards(state.cards, state.groups, state.group, prof ? null : state.tab, query, currentAllow());
@@ -2028,9 +2142,10 @@ function swPaint() {
 }
 function showPane(name) {
   for (const b of document.querySelectorAll('.gtab')) b.classList.toggle('on', b.dataset.pane === name);
-  for (const p of ['downloads', 'profiles', 'settings', 'info']) $('pane' + p[0].toUpperCase() + p.slice(1)).hidden = p !== name;
+  for (const p of ['downloads', 'profiles', 'hide', 'settings', 'info']) $('pane' + p[0].toUpperCase() + p.slice(1)).hidden = p !== name;
   if (name === 'downloads') { paintStats(); renderDlList(); paintBanner(); }
   if (name === 'profiles') { closeProfEdit(); }
+  if (name === 'hide') { $('hideMsg').textContent = ''; renderHide(); }
   if (name === 'settings') swPaint();
   if (name === 'info') $('dbg').textContent = JSON.stringify(gatherInfo(), truncating, 2);
   $('grownups').scrollTop = 0;
@@ -2043,7 +2158,7 @@ function gatherInfo() {
     version: VERSION,
     callbackUsed: CONFIG.redirectUri,
     offlineHelperFile: state.sw,
-    online: navigator.onLine, noDataMode: !!state.noData, treatedAsOffline: state.offline,
+    online: navigator.onLine, noDataMode: !!state.noData, hiddenPlaylists: Object.keys(state.hidden).length, treatedAsOffline: state.offline,
     deviceKeepsDownloads: state.persisted,
     deviceStorage: state.est ? { using: formatBytes(state.est.usage), quota: formatBytes(state.est.quota) } : null,
     savedPlaylists: Object.keys(state.dl).length,
@@ -2373,6 +2488,17 @@ function wire() {
     dlTimer = setTimeout(() => { state.dlQuery = e.target.value; renderDlList(); }, 150);
   });
   $('dlFilter').addEventListener('change', (e) => { state.dlFilter = e.target.value; renderDlList(); });
+  let hideTimer = null;
+  $('hideSearch').addEventListener('input', (e) => {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => { state.hideQuery = e.target.value; renderHide(); }, 150);
+  });
+  const hideView = (v) => { state.hideView = v; state.hideSel.clear(); $('hideMsg').textContent = ''; renderHide(); };
+  $('hvShow').addEventListener('click', () => hideView('show'));
+  $('hvHidden').addEventListener('click', () => hideView('hidden'));
+  $('hideAll').addEventListener('click', () => { for (const c of hideListed()) state.hideSel.add(c.id); renderHide(); });
+  $('hideNone').addEventListener('click', () => { state.hideSel.clear(); renderHide(); });
+  $('hideGo').addEventListener('click', applyHide);
   $('dlAll').addEventListener('click', downloadAll);
   $('dlNone').addEventListener('click', removeAll);
 
@@ -2485,6 +2611,7 @@ function registerHelper() {
   registerHelper();
   loadSettings();
   state.dl = cleanDl(readJson('tm_dl', {}));
+  { const h = readJson('tm_hidden', {}); state.hidden = h && typeof h === 'object' && !Array.isArray(h) ? h : {}; }
   state.profiles = cleanProfiles(readJson('tm_profiles', []));
   state.profileId = fetchStored('tm_profile');
   state.noData = fetchStored('tm_nodata') === 'on';
