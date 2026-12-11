@@ -740,6 +740,10 @@
         <p class="p soft small">Updates the list only. It doesn't download anything.</p>
         <p class="p soft small">Signing out keeps your saved playlists on this device.</p>
       </div>
+      <div class="panel">
+        <button id="gRepair" class="btn danger">Repair saved-files storage</button>
+        <p class="p soft small">Only if saving playlists keeps failing. This clears ALL saved playlists from this device so the storage starts fresh. Nothing is deleted from Yoto, and you can save them again afterwards.</p>
+      </div>
     </div>
 
     <div id="paneInfo" class="pane" hidden>
@@ -756,7 +760,7 @@
 'use strict';
 
 const T0 = performance.now();
-const VERSION = 'v1.5: faster start-up, start-up timings in Info';
+const VERSION = 'v1.6: fixes saving on iPad with many saved playlists';
 // How the group pictures across the top are ordered:
 //   'yoto'   = the same order as in the Yoto app
 //   'newest' = most recently created group first
@@ -1739,10 +1743,13 @@ async function localTrackUrl(id, i) {
   if (!r) throw new Error('missing');
   return URL.createObjectURL(await r.blob());
 }
-async function removeFiles(id) {
+// Deletes one playlist's saved files by name. It never lists every saved file: with hundreds of playlists on
+// an iPad that listing fails ("Internal error"). We know exactly which names exist: meta + one per track.
+async function removeFiles(id, count) {
   const c = await dlStore();
-  const prefix = dlKey(id, '');
-  for (const k of await c.keys()) if (k.url.startsWith(prefix)) await c.delete(k);
+  const n = Math.max(count || 0, (state.dl[id] && state.dl[id].n) || 0);
+  await c.delete(dlKey(id, 'meta'));
+  for (let i = 0; i < n; i++) await c.delete(dlKey(id, 't' + i));
 }
 // At start-up: forget saved playlists whose files have gone (the browser can clear them), and tidy stray files.
 async function reconcileDownloads() {
@@ -1756,21 +1763,6 @@ async function reconcileDownloads() {
   if (changed) saveDl();
   return changed;
 }
-// Later, when nothing else is going on: remove leftover files that don't belong to any saved playlist.
-async function tidyStrayFiles() {
-  if (typeof caches === 'undefined' || state.dlRunning || dlQueue.length) return;
-  const c = await dlStore();
-  const keys = await c.keys();
-  state.timing.savedFiles = keys.length;
-  for (const k of keys) {
-    if (state.dlRunning || dlQueue.length) return;
-    const m = k.url.match(/\/__tm__\/([^/]+)\//);
-    if (!m) continue;
-    const id = decodeURIComponent(m[1]);
-    if (!state.dl[id] && !state.dlStatus[id]) await c.delete(k);
-  }
-}
-
 async function fetchBlob(url, onFrac, signal) {
   dataBlocked();
   const res = await fetch(url, { signal, credentials: 'omit' });
@@ -1802,13 +1794,16 @@ function preloadImages(urls, ms = 15000) {
 }
 
 async function downloadPlaylist(card, job) {
+  state.dlDebug = { playlist: card.title, step: 'getting the track list', online: navigator.onLine };
   const tracks = await fetchTracks(card);
   if (!tracks.some((t) => t.url)) throw new Error('nourl');
+  state.dlDebug = { playlist: card.title, step: 'clearing any old copy', online: navigator.onLine };
   await removeFiles(card.id);
   delete state.dl[card.id]; saveDl();
   const room = state.settings.cap - usedBytes(state.dl);
   const declared = tracks.reduce((s, t) => s + (t.size || 0), 0);
   if (declared && declared > room) throw new Error('space');
+  state.dlDebug = { playlist: card.title, step: 'opening the saved-files storage', online: navigator.onLine };
   const cache = await dlStore();
   const metaTracks = [];
   let total = 0;
@@ -1824,12 +1819,13 @@ async function downloadPlaylist(card, job) {
       total += got.blob.size;
       metaTracks.push({ title: t.title, icon: t.icon, bytes: got.blob.size, type });
     }
+    state.dlDebug = { playlist: card.title, step: 'saving pictures', online: navigator.onLine };
     await preloadImages([card.cover].concat(tracks.map((t) => t.icon)));
     if (job.abort.signal.aborted) throw new Error('cancelled');
     // The "meta" file goes in last: if it's there, the whole playlist is.
     await cache.put(dlKey(card.id, 'meta'), new Response(JSON.stringify({ id: card.id, title: card.title, cover: card.cover, tracks: metaTracks }), { headers: { 'Content-Type': 'application/json' } }));
   } catch (e) {
-    try { await removeFiles(card.id); } catch (e2) {}
+    try { await removeFiles(card.id, metaTracks.length + 1); } catch (e2) {}
     throw e;
   }
   state.dl[card.id] = { at: Date.now(), bytes: total, n: tracks.length, updated: card.updated || 0, title: card.title, cover: card.cover || null };
@@ -1844,6 +1840,7 @@ function humanDlError(e) {
   if (m === 'nodata') return 'No-data mode is on.';
   if (m === 'nourl' || m === 'empty') return "Yoto didn't give a download link for this one.";
   if (e && e.name === 'QuotaExceededError') return 'This device is full.';
+  if (m === 'Internal error') return "This device's storage had a hiccup. Try again. If it keeps happening, use Repair in Settings.";
   if (e instanceof TypeError) return navigator.onLine === false ? 'No internet.' : "Couldn't download. Check the Wi-Fi and try again.";
   return m || 'Something went wrong.';
 }
@@ -1888,7 +1885,7 @@ async function pump() {
     } catch (e) {
       if (e.message === 'cancelled' || job.abort.signal.aborted) { delete state.dlStatus[id]; if (state.dlRun) state.dlRun.total = Math.max(state.dlRun.done, state.dlRun.total - 1); continue; }
       job.s = 'error'; job.msg = humanDlError(e); state.dlRun.failed++;
-      state.dlDebug = Object.assign({}, state.dlDebug, { error: e && e.message, errorName: e && e.name, playlist: card.title, online: navigator.onLine });
+      state.dlDebug = Object.assign({}, state.dlDebug, { error: e && e.message, errorName: e && e.name, where: String((e && e.stack) || '').split('\n').slice(0, 3).join(' | '), playlist: card.title, online: navigator.onLine });
       // Out of space, no internet or signed out: carrying on would only fail the same way.
       if (['space', 'signin'].includes(e.message) || e instanceof TypeError) {
         for (const rest of dlQueue.splice(0)) {
@@ -2051,6 +2048,18 @@ async function downloadAll() {
   if (known > state.settings.cap - usedBytes(state.dl)) msg += '\n\nThat is more than the space left, so it will stop when the space runs out.';
   if (!confirm(msg)) return;
   for (const c of todo) { if (state.dlStatus[c.id]) delete state.dlStatus[c.id]; enqueueDownload(c); }
+}
+async function repairStorage() {
+  const n = Object.keys(state.dl).length;
+  if (!confirm('This removes ALL ' + n + ' saved playlists from this device so the storage can start fresh. Nothing is deleted from Yoto, and you can save them again afterwards. Continue?')) return;
+  for (const id of Object.keys(state.dlStatus)) { try { cancelDownload(id); } catch (e) {} }
+  dlQueue.length = 0; state.dlStatus = {};
+  let ok = true;
+  try { await caches.delete(DL_CACHE); } catch (e) { ok = false; }
+  if (ok) { state.dl = {}; saveDl(); }
+  paintStats(); paintTally(); renderDlList(); renderLibrary();
+  alert(ok ? 'Done. Saved playlists were cleared. You can save them again from the Downloads tab.'
+    : 'The device would not clear the saved files. Fully close the app, open it again, then press this button once more.');
 }
 async function removeAll() {
   const gone = dlListed().filter((c) => state.dl[c.id] || state.dlStatus[c.id]);
@@ -2515,6 +2524,7 @@ function wire() {
   $('hideGo').addEventListener('click', applyHide);
   $('dlAll').addEventListener('click', downloadAll);
   $('dlNone').addEventListener('click', removeAll);
+  $('gRepair').addEventListener('click', repairStorage);
 
   $('profAdd').addEventListener('click', () => openProfEdit(null));
   let pfTimer = null;
@@ -2657,7 +2667,6 @@ function registerHelper() {
   state.timing.libraryMs = Math.round(performance.now() - tL);
   if (!state.timing.firstScreenMs) state.timing.firstScreenMs = Math.round(performance.now() - T0);
   refreshEstimate();
-  setTimeout(() => { tidyStrayFiles().catch(() => {}); }, 20000);
 })();
 </script>
 </body>
