@@ -755,7 +755,8 @@
 <script>
 'use strict';
 
-const VERSION = 'v1.4: hide playlists, recently played size';
+const T0 = performance.now();
+const VERSION = 'v1.5: faster start-up, start-up timings in Info';
 // How the group pictures across the top are ordered:
 //   'yoto'   = the same order as in the Yoto app
 //   'newest' = most recently created group first
@@ -1033,7 +1034,7 @@ const state = {
   offline: false, dl: {}, dlStatus: {}, dlRunning: false, dlRun: null, dlDebug: null,
   settings: { cap: 2 * GB, onlyDl: false, lock: true },
   profiles: [], profileId: null, libDirty: false,
-  dlFilter: 'all', dlQuery: '', hidden: {}, hideSel: new Set(), hideView: 'show', hideQuery: '', est: null, persisted: null, sw: 'not started',
+  timing: {}, dlFilter: 'all', dlQuery: '', hidden: {}, hideSel: new Set(), hideView: 'show', hideQuery: '', est: null, persisted: null, sw: 'not started',
   playSeq: 0, openTok: 0, blobUrl: null, pre: null
 };
 function setCards(list) { state.cards = list; state.byId = new Map(list.map((c) => [c.id, c])); }
@@ -1745,19 +1746,29 @@ async function removeFiles(id) {
 }
 // At start-up: forget saved playlists whose files have gone (the browser can clear them), and tidy stray files.
 async function reconcileDownloads() {
-  if (typeof caches === 'undefined') return;
+  if (typeof caches === 'undefined') return false;
   const c = await dlStore();
-  const keys = await c.keys();
-  const have = new Set(keys.map((k) => k.url));
   let changed = false;
+  // One quick look per saved playlist (not a scan of every saved file, which gets slower the more you save).
   for (const id of Object.keys(state.dl)) {
-    if (!have.has(dlKey(id, 'meta'))) { delete state.dl[id]; changed = true; }
-  }
-  for (const k of keys) {
-    const m = k.url.match(/\/__tm__\/([^/]+)\//);
-    if (m && !state.dl[decodeURIComponent(m[1])]) await c.delete(k);
+    if (!(await c.match(dlKey(id, 'meta')))) { delete state.dl[id]; changed = true; }
   }
   if (changed) saveDl();
+  return changed;
+}
+// Later, when nothing else is going on: remove leftover files that don't belong to any saved playlist.
+async function tidyStrayFiles() {
+  if (typeof caches === 'undefined' || state.dlRunning || dlQueue.length) return;
+  const c = await dlStore();
+  const keys = await c.keys();
+  state.timing.savedFiles = keys.length;
+  for (const k of keys) {
+    if (state.dlRunning || dlQueue.length) return;
+    const m = k.url.match(/\/__tm__\/([^/]+)\//);
+    if (!m) continue;
+    const id = decodeURIComponent(m[1]);
+    if (!state.dl[id] && !state.dlStatus[id]) await c.delete(k);
+  }
 }
 
 async function fetchBlob(url, onFrac, signal) {
@@ -2158,7 +2169,10 @@ function gatherInfo() {
     version: VERSION,
     callbackUsed: CONFIG.redirectUri,
     offlineHelperFile: state.sw,
-    online: navigator.onLine, noDataMode: !!state.noData, hiddenPlaylists: Object.keys(state.hidden).length, treatedAsOffline: state.offline,
+    online: navigator.onLine, noDataMode: !!state.noData,
+    startUp: Object.assign({ savedPlaylists: Object.keys(state.dl).length }, state.timing, (() => {
+      try { const n = performance.getEntriesByType('navigation')[0]; return n ? { pageArrivedMs: Math.round(n.responseEnd), pageReadyMs: Math.round(n.domContentLoadedEventEnd) } : {}; } catch (e) { return {}; }
+    })()), hiddenPlaylists: Object.keys(state.hidden).length, treatedAsOffline: state.offline,
     deviceKeepsDownloads: state.persisted,
     deviceStorage: state.est ? { using: formatBytes(state.est.usage), quota: formatBytes(state.est.quota) } : null,
     savedPlaylists: Object.keys(state.dl).length,
@@ -2633,11 +2647,17 @@ function registerHelper() {
   state.prevOpen = Number(fetchStored('tm_lastopen')) || null;
   store('tm_lastopen', String(Date.now()));
   state.fresh = newIds(state.seen, newCutoff(state.prevOpen, Date.now()));
-  try { await reconcileDownloads(); } catch (e) {}
   const cached = loadLibraryCache();
-  if (cached.length) { setCards(cached); state.groups = loadGroupsCache(); renderLibrary(); showLibrary(); }
+  if (cached.length) { setCards(cached); state.groups = loadGroupsCache(); renderLibrary(); showLibrary(); state.timing.firstScreenMs = Math.round(performance.now() - T0); }
+  // Checking the saved files happens in the background so it never holds up the first screen.
+  const tR = performance.now();
+  reconcileDownloads().then((changed) => { state.timing.checkSavedMs = Math.round(performance.now() - tR); if (changed) renderLibrary(); }).catch(() => {});
+  const tL = performance.now();
   try { await loadLibrary(); } catch (e) { handleLoadError(e); }
+  state.timing.libraryMs = Math.round(performance.now() - tL);
+  if (!state.timing.firstScreenMs) state.timing.firstScreenMs = Math.round(performance.now() - T0);
   refreshEstimate();
+  setTimeout(() => { tidyStrayFiles().catch(() => {}); }, 20000);
 })();
 </script>
 </body>
